@@ -1,0 +1,166 @@
+# Copper's CI on melt-umn's self-hosted runners, in place of its Jenkinsfile's
+# "Silver integration" and "Deploy stable" stages. (maven.yml builds and tests
+# Copper itself, on GitHub's runners.)
+#
+# Every commit's jars rebuild Silver from scratch (deep-rebuild), with Silver
+# from the branch with the same name as this one, else develop. develop's are
+# then published at https://attribute-gramma.rs/downloads/copper-dev/jars/,
+# where Silver's fetch-jars --copper, and its CI's fetch_copper_jars, get them.
+#
+# The runners' shared cache (ci-cache, from attribute-gramma's NixOS config)
+# reuses builds with the same inputs: Copper's by its sources, and Silver's by
+# the same key Silver's own CI uses, so Silver built with these jars here isn't
+# built again there, or the other way around.
+#
+# Pull requests from forks run on our hardware too, so they wait for a
+# maintainer's approval (the "Require approval for all external contributors"
+# setting).
+
+name: Silver
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      rebuild:
+        description: Ignore the cache, and rebuild everything.
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# Rather than bash -e, so a failure in a pipeline fails the step too.
+defaults:
+  run:
+    shell: bash
+
+env:
+  BRANCH: ${{ github.head_ref || github.ref_name }}
+  CI_CACHE_REFRESH: ${{ inputs.rebuild && '1' || '' }}
+
+jobs:
+  silver:
+    # Pull requests from branches in this repo already build on push, so only
+    # forks' pull requests build here.
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: [self-hosted, melt]
+    # A newer push to the same branch cancels this.
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.ref }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: copper
+
+      - name: Build Copper
+        working-directory: copper
+        env:
+          # Only the jars, in target/, are kept, so the cache doesn't hold every
+          # module's classes too.
+          BUILD: >-
+            mvn -B -DskipTests package &&
+            find . -mindepth 2 -name target -type d -prune -exec rm -rf {} +
+        run: ci-cache build "$(ci-cache key copper "$(ci-cache tree .)")" . copper -- sh -c "$BUILD"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: copper-jars
+          path: |
+            copper/target/CopperCompiler.jar
+            copper/target/CopperRuntime.jar
+          if-no-files-found: error
+
+      - name: Get Silver
+        run: |
+          # GitHub sometimes fails requests, or leaves them hanging; these
+          # retry. A transfer that stalls gives up after 30s, and anything else
+          # after 2 minutes, not git's 5.
+          export GIT_HTTP_LOW_SPEED_LIMIT=1000 GIT_HTTP_LOW_SPEED_TIME=30
+          backoff() {
+            sleep $(($1 * 10 + RANDOM % 10))
+          }
+          # Our branch if Silver has it, else develop. Only "no such branch"
+          # falls back to develop.
+          for try in 1 2 3 4 5; do
+            rc=0
+            timeout 60 git ls-remote --exit-code --heads https://github.com/melt-umn/silver.git "$BRANCH" >/dev/null || rc=$?
+            case $rc in
+              0) branch=$BRANCH; break ;;
+              2) branch=develop; break ;;
+            esac
+            [ "$try" = 5 ] && { echo "Couldn't look up Silver's branches." >&2; exit 1; }
+            backoff "$try"
+          done
+          # fetch-jars walks Silver's history, looking for a commit with jars.
+          for try in 1 2 3 4 5; do
+            timeout 120 git clone -q --filter=blob:none --branch "$branch" https://github.com/melt-umn/silver.git silver && break
+            rm -rf silver
+            [ "$try" = 5 ] && exit 1
+            backoff "$try"
+          done
+          commit=$(git -C silver rev-parse HEAD)
+          echo "- **silver**: $branch, at [${commit:0:9}](https://github.com/melt-umn/silver/commit/$commit)" >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Get Silver's jars, with these Copper ones
+        working-directory: silver
+        run: |
+          # fetch-jars asks GitHub where develop is, which sometimes hangs for
+          # minutes or fails; this tries again.
+          for try in 1 2 3 4 5; do
+            rc=0
+            timeout 180 ./fetch-jars || rc=$?
+            [ "$rc" = 0 ] && break
+            [ "$try" = 5 ] && exit "$rc"
+            sleep $((try * 10 + RANDOM % 10))
+          done
+          cp ../copper/target/CopperCompiler.jar ../copper/target/CopperRuntime.jar jars/
+
+      - name: Build Silver
+        working-directory: silver
+        run: |
+          # The key Silver's CI gives its build: its sources, and the jars it
+          # uses but doesn't build, like these.
+          inputs=$(for jar in jars/*.jar; do
+            case ${jar##*/} in
+              silver.*) ;; # What the build makes.
+              *) sha256sum "$jar" ;;
+            esac
+          done)
+          key=$(ci-cache key silver "$(ci-cache tree .)" "$inputs" ./deep-rebuild)
+          ci-cache build "$key" . silver -- ./deep-rebuild
+
+  # develop's jars, for fetch-jars --copper, as Jenkins copied them to the
+  # stable jars.
+  deploy:
+    needs: silver
+    if: github.event_name == 'push' && github.ref == 'refs/heads/develop'
+    runs-on: [self-hosted, melt-deploy]
+    concurrency:
+      group: ${{ github.workflow }}-deploy
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: copper-jars
+          path: jars
+      - run: |
+          dest="$MELT_ARTIFACTS/copper-dev"
+          # Stage, then rename into place, so nobody downloads a mix of old and
+          # new jars.
+          incoming=$(mktemp -d "$dest/.incoming.XXXXXX")
+          cp jars/*.jar "$incoming/"
+          printf 'commit=%s\nrun=%s\n' "$GITHUB_SHA" \
+            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            > "$incoming/provenance"
+          for f in "$incoming"/*; do mv -f "$f" "$dest/"; done
+          rmdir "$incoming"
+          (
+            cd "$dest"
+            find . -maxdepth 1 -type f ! -name '.*' ! -name SHA256SUMS -printf '%P\0' |
+              sort -z | xargs -0 sha256sum > .SHA256SUMS.new
+            mv .SHA256SUMS.new SHA256SUMS
+          )
